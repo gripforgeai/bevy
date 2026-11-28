@@ -50,9 +50,9 @@ pub enum CachedPipelineState {
     Queued,
     /// The pipeline GPU object is being created.
     Creating(Task<Result<Pipeline, ShaderCacheError>>),
-    /// GripForge (player/vendor, `gripforge_pending` of wgpu): the pipeline GPU object is made but the browser still
-    /// builds it on its own threads (a GL program still linking on WebGL2): drawn with once it is ready, never waited
-    /// for. Only on the web.
+    /// GripForge (`gripforge_pending` of wgpu): the pipeline GPU object is made but the browser still builds it on its
+    /// own threads (a GL program still linking on WebGL2, a `create*PipelineAsync` promise not resolved on WebGPU):
+    /// used once it is ready, never waited for. Only on the web.
     Linking(Pipeline, WgpuPendingPipeline),
     /// The pipeline GPU object was created successfully and is available (allocated on the GPU).
     Ok(Pipeline),
@@ -1136,11 +1136,13 @@ fn create_pipeline_task(
     // GripForge (wgpu `gripforge_pending`): a pipeline made before, by someone else, is not this one.
     let _ = wgpu::gripforge_pending::take_pending_pipeline(None);
     match bevy_tasks::block_on(task) {
-        // On the web the browser may still build it (a GL program linking on its own threads): asked each frame.
-        Ok(pipeline) => match wgpu::gripforge_pending::take_pending_pipeline(match &pipeline {
-            Pipeline::RenderPipeline(p) | Pipeline::MeshPipeline(p) => Some(&**p),
-            Pipeline::ComputePipeline(_) => None,
-        }) {
+        // On the web the browser may still build it (on its own threads): asked each frame.
+        Ok(pipeline) => match wgpu::gripforge_pending::take_pending_pipeline(Some(match &pipeline {
+            Pipeline::RenderPipeline(p) | Pipeline::MeshPipeline(p) => {
+                wgpu::gripforge_pending::MadePipeline::Render(&**p)
+            }
+            Pipeline::ComputePipeline(p) => wgpu::gripforge_pending::MadePipeline::Compute(&**p),
+        })) {
             Some(pending) => CachedPipelineState::Linking(pipeline, WgpuPendingPipeline::new(pending)),
             None => CachedPipelineState::Ok(pipeline),
         },
