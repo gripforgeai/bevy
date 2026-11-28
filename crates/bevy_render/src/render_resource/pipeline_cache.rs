@@ -1122,6 +1122,12 @@ pub fn set_creation_budget_us(us: u32) {
     CREATION_BUDGET_US.store(us, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Pipelines started or finished this frame are not the only ones: those still waiting to start (`Queued`) and
+/// those being made. Read by the player to know the scene is complete.
+pub fn pending_pipelines(cache: &PipelineCache) -> usize {
+    cache.waiting_pipelines.len() + cache.new_pipelines.lock().map(|n| n.len()).unwrap_or(0)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn creation_budget() -> Option<core::time::Duration> {
     match CREATION_BUDGET_US.load(core::sync::atomic::Ordering::Relaxed) {
