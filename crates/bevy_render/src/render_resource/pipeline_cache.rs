@@ -50,6 +50,10 @@ pub enum CachedPipelineState {
     Queued,
     /// The pipeline GPU object is being created.
     Creating(Task<Result<Pipeline, ShaderCacheError>>),
+    /// GripForge (`gripforge_pending` of wgpu): the pipeline GPU object is made but the browser still builds it on its
+    /// own threads (a GL program still linking on WebGL2, a `create*PipelineAsync` promise not resolved on WebGPU):
+    /// used once it is ready, never waited for. Only on the web.
+    Linking(Pipeline, WgpuPendingPipeline),
     /// The pipeline GPU object was created successfully and is available (allocated on the GPU).
     Ok(Pipeline),
     /// An error occurred while trying to create the pipeline GPU object.
@@ -73,7 +77,7 @@ impl CachedPipelineState {
             CachedPipelineState::Queued => {
                 panic!("Pipeline has not been compiled yet. It is still in the 'Queued' state.")
             }
-            CachedPipelineState::Creating(..) => {
+            CachedPipelineState::Creating(..) | CachedPipelineState::Linking(..) => {
                 panic!("Pipeline has not been compiled yet. It is still in the 'Creating' state.")
             }
             CachedPipelineState::Err(err) => panic!("{}", err),
@@ -92,6 +96,10 @@ type LayoutCacheKey = (
 );
 
 wgpu_wrapper! {
+    /// GripForge: a pipeline the browser still builds (`CachedPipelineState::Linking`).
+    #[derive(Debug)]
+    pub struct WgpuPendingPipeline(wgpu::gripforge_pending::PendingPipeline);
+
     struct WgpuPipelineLayout(PipelineLayout);
 
     struct WgpuShaderModule(ShaderModule);
@@ -395,6 +403,13 @@ impl PipelineCache {
                 Ok(p) => CachedPipelineState::Ok(p),
                 Err(e) => CachedPipelineState::Err(e),
             };
+        }
+        // GripForge: someone who must have it now waits for the browser.
+        if let CachedPipelineState::Linking(_, pending) = state {
+            pending.finish();
+            if let CachedPipelineState::Linking(p, _) = mem::replace(state, CachedPipelineState::Queued) {
+                *state = CachedPipelineState::Ok(p);
+            }
         }
     }
 
@@ -922,6 +937,18 @@ impl PipelineCache {
                 };
             }
 
+            // GripForge: asked each frame, never waited for; drawn with from the frame the browser finished it.
+            CachedPipelineState::Linking(_, pending) => {
+                if pending.ready() {
+                    if let CachedPipelineState::Linking(p, _) =
+                        mem::replace(&mut cached_pipeline.state, CachedPipelineState::Queued)
+                    {
+                        cached_pipeline.state = CachedPipelineState::Ok(p);
+                    }
+                    return;
+                }
+            }
+
             CachedPipelineState::Creating(task) => match bevy_tasks::futures::check_ready(task) {
                 Some(Ok(pipeline)) => {
                     cached_pipeline.state = CachedPipelineState::Ok(pipeline);
@@ -1106,8 +1133,19 @@ fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     _sync: bool,
 ) -> CachedPipelineState {
+    // GripForge (wgpu `gripforge_pending`): a pipeline made before, by someone else, is not this one.
+    let _ = wgpu::gripforge_pending::take_pending_pipeline(None);
     match bevy_tasks::block_on(task) {
-        Ok(pipeline) => CachedPipelineState::Ok(pipeline),
+        // On the web the browser may still build it (on its own threads): asked each frame.
+        Ok(pipeline) => match wgpu::gripforge_pending::take_pending_pipeline(Some(match &pipeline {
+            Pipeline::RenderPipeline(p) | Pipeline::MeshPipeline(p) => {
+                wgpu::gripforge_pending::MadePipeline::Render(&**p)
+            }
+            Pipeline::ComputePipeline(p) => wgpu::gripforge_pending::MadePipeline::Compute(&**p),
+        })) {
+            Some(pending) => CachedPipelineState::Linking(pipeline, WgpuPendingPipeline::new(pending)),
+            None => CachedPipelineState::Ok(pipeline),
+        },
         Err(err) => CachedPipelineState::Err(err),
     }
 }
