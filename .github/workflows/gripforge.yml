@@ -1,0 +1,58 @@
+# GripForge fork: builds and tests the crates GripForge changes (bevy_animation, bevy_render), natively and for
+# wasm32-unknown-unknown with each web backend (WebGPU, WebGL2). The upstream workflows are disabled in this fork.
+name: GripForge
+
+on:
+  push:
+    branches: ["feat/gripforge-**"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  native:
+    name: Native (build + tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: wgpu of the matching fork branch
+        if: endsWith(github.ref_name, '-pipelines')
+        run: bash .github/gripforge-wgpu-patch.sh feat/gripforge-30.0.1-pipelines
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gripforge-native-${{ github.ref_name }}
+      - name: Build
+        run: cargo build -p bevy_animation -p bevy_render
+      - name: Tests
+        run: cargo test -p bevy_animation -p bevy_render
+
+  wasm:
+    name: wasm32 (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [webgpu, webgl]
+    env:
+      RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown && rustup default stable
+      - name: wgpu of the matching fork branch
+        if: endsWith(github.ref_name, '-pipelines')
+        run: bash .github/gripforge-wgpu-patch.sh feat/gripforge-30.0.1-pipelines
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gripforge-wasm-${{ matrix.backend }}-${{ github.ref_name }}
+      - name: Build
+        run: cargo build -p bevy_animation -p bevy_render --target wasm32-unknown-unknown --features bevy_render/${{ matrix.backend }}
+      - name: Tests (build only, no browser)
+        run: cargo test --no-run -p bevy_animation -p bevy_render --lib --target wasm32-unknown-unknown --features bevy_render/${{ matrix.backend }}
