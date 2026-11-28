@@ -1,5 +1,6 @@
 # GripForge fork: builds and tests the crates GripForge changes (bevy_animation, bevy_render), natively and for
-# wasm32-unknown-unknown with each web backend (WebGPU, WebGL2). The upstream workflows are disabled in this fork.
+# wasm32-unknown-unknown with each web backend (WebGPU, WebGL2). The tests run natively: on wasm they need a browser,
+# and their dev-dependencies pull getrandom without a web backend (upstream does not build them for wasm either). The upstream workflows are disabled in this fork.
 name: GripForge
 
 on:
@@ -54,5 +55,3 @@ jobs:
           key: gripforge-wasm-${{ matrix.backend }}-${{ github.ref_name }}
       - name: Build
         run: cargo build -p bevy_animation -p bevy_render --target wasm32-unknown-unknown --features bevy_render/${{ matrix.backend }}
-      - name: Tests (build only, no browser)
-        run: cargo test --no-run -p bevy_animation -p bevy_render --lib --target wasm32-unknown-unknown --features bevy_render/${{ matrix.backend }}
