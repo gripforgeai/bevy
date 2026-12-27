@@ -612,6 +612,13 @@ fn apply_pbr_lighting(
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
+        // A fully occluded direct lobe has zero contribution. Transmitted light
+        // is shaded from another position, and cascade visualisation uses the result.
+        @if(!STANDARD_MATERIAL_DIFFUSE_TRANSMISSION && !DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES) {
+            if shadow == 0.0 {
+                continue;
+            }
+        }
         var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
 
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
