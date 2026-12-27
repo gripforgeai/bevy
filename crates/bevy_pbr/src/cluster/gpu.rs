@@ -813,12 +813,36 @@ fn cluster_on_gpu(
         Option<&ViewLightsUniformOffset>,
         Option<&ViewUniformOffset>,
         Option<&ExtractedClusterConfig>,
+        Option<&ViewClusterBindings>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     clustering_mesh_buffers: Res<GpuClusteringMeshBuffers>,
     render_view_clustering_readback_data: Res<RenderViewClusteringReadbackData>,
     mut render_context: RenderContext,
 ) {
+    let view = view_query.into_inner();
+    // Reset the per-frame GPU counters in command order before any early exit.
+    // No hot-path allocation and no upload of CPU zero-filled arrays. Metadata
+    // is rewritten by upload_view_gpu_clustering_buffers for every view.
+    if let (Some(gpu), Some(bindings), Some(_)) = (view.1, view.9, view.8)
+        && let super::ViewClusterBuffers::Storage {
+            clusterable_object_index_lists: indices,
+            cluster_offsets_and_counts: offsets,
+        } = &bindings.buffers
+    {
+        let encoder = render_context.command_encoder();
+        for buffer in [
+            indices.buffer(),
+            offsets.buffer(),
+            gpu.z_slices_buffer.buffer(),
+            gpu.scratchpad_offsets_and_counts_buffer.buffer(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            encoder.clear_buffer(buffer, 0, None);
+        }
+    }
     let (
         view_main_entity,
         Some(view_gpu_clustering_buffers),
@@ -829,7 +853,8 @@ fn cluster_on_gpu(
         Some(view_lights_uniform_offset),
         Some(view_uniform_offset),
         Some(extracted_cluster_config),
-    ) = view_query.into_inner()
+        _,
+    ) = view
     else {
         trace!("Failed to match view query; not clustering");
         return;
@@ -1603,10 +1628,11 @@ pub fn extract_clusters_for_gpu_clustering(
 /// views.
 pub(crate) fn prepare_clusters_for_gpu_clustering(
     mut commands: Commands,
-    views_query: Query<(
+    mut views_query: Query<(
         Entity,
         &MainEntity,
         &ExtractedClusterConfig,
+        Option<(&mut ViewClusterBindings, &mut ViewGpuClusteringBuffers)>,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
     )>,
@@ -1632,18 +1658,14 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         view_entity,
         view_main_entity,
         extracted_cluster_config,
+        previous,
         maybe_environment_maps,
         maybe_irradiance_volumes,
-    ) in &views_query
+    ) in &mut views_query
     {
-        // Allocate the cluster array.
-        let mut view_clusters_bindings =
-            ViewClusterBindings::new(BufferBindingType::Storage { read_only: false });
-        view_clusters_bindings.clear();
         let cluster_count = extracted_cluster_config.dimensions.x as usize
             * extracted_cluster_config.dimensions.y as usize
             * extracted_cluster_config.dimensions.z as usize;
-        view_clusters_bindings.reserve_clusters(cluster_count);
 
         all_view_main_entities.insert(*view_main_entity);
 
@@ -1658,11 +1680,43 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             })
             .lock()
         else {
-            warn!("Failed to acquire lock for view clustering buffer size data; skipping buffer creation for view: {}", view_entity.to_bits());
+            warn!(
+                "Failed to acquire lock for view clustering buffer size data; skipping buffer creation for view: {}",
+                view_entity.to_bits()
+            );
             continue;
         };
 
-        let mut view_gpu_clustering_buffers = ViewGpuClusteringBuffers::new();
+        // Keep ownership on the view. Rebuild both components on any size change,
+        // including a shrink, so smaller viewports do not pin the previous allocation.
+        let capacity = view_clustering_buffer_size_data.max_index_list_capacity;
+        let z_capacity = view_clustering_buffer_size_data.z_slice_list_capacity;
+        let mut fresh = None;
+        let view_gpu_clustering_buffers = match previous {
+            Some((bindings, buffers))
+                if matches!(&bindings.buffers, super::ViewClusterBuffers::Storage { .. })
+                    && bindings.n_offsets == cluster_count
+                    && bindings.n_indices == capacity
+                    && buffers.z_slices_buffer.len() == z_capacity
+                    && buffers.scratchpad_offsets_and_counts_buffer.len()
+                        == cluster_count.max(1) =>
+            {
+                buffers.into_inner()
+            }
+            _ => {
+                let mut bindings =
+                    ViewClusterBindings::new(BufferBindingType::Storage { read_only: false });
+                bindings.reserve_clusters(cluster_count);
+                bindings.reserve_indices(capacity);
+                bindings.write_buffers(render_device, &render_queue);
+                let mut buffers = ViewGpuClusteringBuffers::new();
+                buffers.z_slices_buffer.add_multiple(z_capacity);
+                buffers
+                    .scratchpad_offsets_and_counts_buffer
+                    .add_multiple(cluster_count.max(1));
+                &mut fresh.insert((bindings, buffers)).1
+            }
+        };
 
         // Count the number of each type of clusterable object that we have.
         let clustered_light_count = gpu_clustered_lights_storage.data.len() as u32;
@@ -1698,29 +1752,9 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             farthest_z: 0,
         };
 
-        // Allocate Z slices.
-        if view_gpu_clustering_buffers.z_slices_buffer.len()
-            < view_clustering_buffer_size_data.z_slice_list_capacity
-        {
-            view_gpu_clustering_buffers.z_slices_buffer.add_multiple(
-                view_clustering_buffer_size_data.z_slice_list_capacity
-                    - view_gpu_clustering_buffers.z_slices_buffer.len(),
-            );
+        if let Some(pair) = fresh {
+            commands.entity(view_entity).insert(pair);
         }
-
-        // Make room for the appropriate number of indices.
-        view_clusters_bindings
-            .reserve_indices(view_clustering_buffer_size_data.max_index_list_capacity);
-        view_clusters_bindings.write_buffers(render_device, &render_queue);
-
-        // Allocate scratchpad offsets and counts.
-        view_gpu_clustering_buffers
-            .scratchpad_offsets_and_counts_buffer
-            .add_multiple(cluster_count);
-
-        commands
-            .entity(view_entity)
-            .insert((view_clusters_bindings, view_gpu_clustering_buffers));
     }
 
     // Clear out clustering allocations corresponding to views that don't exist
