@@ -10,76 +10,13 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::{SortedRenderPhase, ViewBinnedRenderPhases, ViewSortedRenderPhases},
+    render_phase::ViewBinnedRenderPhases,
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
 };
 
-use super::{AlphaMask3d, Transparent3d};
-use crate::oit::OrderIndependentTransparencySettings;
-
-/// Allows adjacent opaque and sorted transparent draws to share an MSAA render
-/// pass. Insert in the render world only if nothing uses the intermediate color
-/// or changes pass state between these systems. The per-view predicate must be
-/// stable during the main pass and reject transmission, atmosphere and custom
-/// effects that need the separate passes. Absent by default.
-#[derive(Resource)]
-pub struct JoinMsaaPasses(pub fn(&World, Entity) -> bool);
-
-fn eligible_for_join(multisampled: bool, full_view: bool, oit: bool, adjacent: bool) -> bool {
-    multisampled && full_view && !oit && adjacent
-}
-
-// Both systems consult the same immutable phase lists. The standalone pass
-// still runs if the opaque system lacks any of its required view data.
-pub(super) fn joined_transparency<'w>(
-    world: &'w World,
-    entity: Entity,
-    view: &ExtractedView,
-    camera: &ExtractedCamera,
-    target: &ViewTarget,
-    resolution: Option<&MainPassResolutionOverride>,
-) -> Option<&'w SortedRenderPhase<Transparent3d>> {
-    let enabled = world.get_resource::<JoinMsaaPasses>()?;
-    if !eligible_for_join(
-        target.sampled_main_texture().is_some(),
-        camera.viewport.is_none() && resolution.is_none(),
-        world
-            .get::<OrderIndependentTransparencySettings>(entity)
-            .is_some(),
-        (enabled.0)(world, entity),
-    ) {
-        return None;
-    }
-    let key = &view.retained_view_entity;
-    world.get::<ViewUniformOffset>(entity)?;
-    world
-        .get_resource::<ViewBinnedRenderPhases<Opaque3d>>()?
-        .get(key)?;
-    world
-        .get_resource::<ViewBinnedRenderPhases<AlphaMask3d>>()?
-        .get(key)?;
-    world
-        .get_resource::<ViewSortedRenderPhases<Transparent3d>>()?
-        .get(key)
-        .filter(|phase| !phase.items.is_empty())
-}
-
-#[test]
-fn join_requires_adjacent_full_multisampled_views_without_oit() {
-    for flags in 0..16 {
-        assert_eq!(
-            eligible_for_join(
-                flags & 1 != 0,
-                flags & 2 != 0,
-                flags & 4 != 0,
-                flags & 8 != 0
-            ),
-            flags == 0b1011,
-        );
-    }
-}
+use super::AlphaMask3d;
 
 pub fn main_opaque_pass_3d(
     world: &World,
@@ -124,32 +61,18 @@ pub fn main_opaque_pass_3d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let joined = joined_transparency(
-        world,
-        view_entity,
-        extracted_view,
-        camera,
-        target,
-        resolution_override,
-    );
-    let label = if joined.is_some() {
-        "main_color_pass_3d"
-    } else {
-        "main_opaque_pass_3d"
-    };
-
     let color_attachments = [Some(target.get_color_attachment())];
     let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-        label: Some(label),
+        label: Some("main_opaque_pass_3d"),
         color_attachments: &color_attachments,
         depth_stencil_attachment,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    let pass_span = diagnostics.pass_span(&mut render_pass, label);
+    let pass_span = diagnostics.pass_span(&mut render_pass, "main_opaque_pass_3d");
 
     if let Some(viewport) =
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
@@ -184,14 +107,6 @@ pub fn main_opaque_pass_3d(
             &[view_uniform_offset.offset, skybox_bind_group.1],
         );
         render_pass.draw(0..3, 0..1);
-    }
-
-    // Preserve the draw order, the multisample color and the depth attachment.
-    // The only resolve happens after the final blended draw.
-    if let Some(phase) = joined
-        && let Err(err) = phase.render(&mut render_pass, world, view_entity)
-    {
-        error!("Error encountered while rendering the transparent phase {err:?}");
     }
 
     pass_span.end(&mut render_pass);

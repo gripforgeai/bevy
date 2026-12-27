@@ -1,3 +1,8 @@
+#[cfg(any(
+    test,
+    all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+))]
+mod buffer_groups;
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
 mod render_context;
@@ -107,6 +112,14 @@ pub fn render_system(
     let _span = info_span!("main_render_schedule").entered();
 
     world.run_schedule(RenderGraph);
+
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    if let Some(device) = world.get_resource::<RenderDevice>() {
+        device.finish_buffer_groups();
+    }
 
     // Browser WebGPU enqueues writes directly. An empty encoder after the graph
     // adds a second submission to the completion fence on every ordinary frame.

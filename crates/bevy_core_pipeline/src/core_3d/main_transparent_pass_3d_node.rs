@@ -42,19 +42,6 @@ pub fn main_transparent_pass_3d(
         oit_resolve_pipeline_id,
     ) = view.into_inner();
 
-    if super::main_opaque_pass_3d_node::joined_transparency(
-        world,
-        view_entity,
-        extracted_view,
-        camera,
-        target,
-        resolution_override,
-    )
-    .is_some()
-    {
-        return;
-    }
-
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)
     else {
         return;

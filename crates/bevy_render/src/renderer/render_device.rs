@@ -19,6 +19,11 @@ wgpu_wrapper! {
 #[derive(Resource, Clone)]
 pub struct RenderDevice {
     device: WgpuDevice,
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    buffer_groups: Option<std::sync::Arc<super::buffer_groups::BufferGroups>>,
 }
 
 impl From<wgpu::Device> for RenderDevice {
@@ -31,6 +36,34 @@ impl RenderDevice {
     pub fn new(device: wgpu::Device) -> Self {
         Self {
             device: WgpuDevice::new(device),
+            #[cfg(any(
+                test,
+                all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+            ))]
+            buffer_groups: None,
+        }
+    }
+
+    /// Opt in on the render world's device before drawing. Retain up to 96
+    /// buffer-only bind groups for reuse across one idle frame. Do not use
+    /// for applications requiring unique bind group identities on each call.
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    pub fn enable_buffer_group_reuse(&mut self) {
+        self.buffer_groups.get_or_insert_with(|| {
+            std::sync::Arc::new(super::buffer_groups::BufferGroups::empty())
+        });
+    }
+
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    pub(super) fn finish_buffer_groups(&self) {
+        if let Some(groups) = &self.buffer_groups {
+            groups.finish_frame();
         }
     }
 
@@ -157,12 +190,22 @@ impl RenderDevice {
         layout: &'a BindGroupLayout,
         entries: &'a [BindGroupEntry<'a>],
     ) -> BindGroup {
-        let wgpu_bind_group = self.device.create_bind_group(&BindGroupDescriptor {
-            label: label.into(),
-            layout,
-            entries,
-        });
-        BindGroup::from(wgpu_bind_group)
+        let label = label.into();
+        let create = || {
+            BindGroup::from(self.device.create_bind_group(&BindGroupDescriptor {
+                label,
+                layout,
+                entries,
+            }))
+        };
+        #[cfg(any(
+            test,
+            all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+        ))]
+        if let Some(groups) = &self.buffer_groups {
+            return groups.get_or_create(label, layout, entries, create);
+        }
+        create()
     }
 
     /// Creates a [`BindGroupLayout`](wgpu::BindGroupLayout).
