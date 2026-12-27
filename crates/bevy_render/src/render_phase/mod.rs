@@ -1055,6 +1055,25 @@ impl<BPI> BinnedRenderPhase<BPI>
 where
     BPI: BinnedPhaseItem,
 {
+    /// Stably order intact mesh batches before preparation, using one representative
+    /// per batch. Run during phase sorting, after queueing and before preparing
+    /// instance buffers. No instance, indirect parameter or cached bin key moves
+    /// between batches. Unbatchable and non-mesh items keep their own order.
+    pub fn sort_mesh_batches_by_key<T: Ord>(
+        &mut self,
+        mut key: impl FnMut(Option<MainEntity>) -> T,
+    ) {
+        if self.multidrawable_meshes.len() > 1 {
+            self.multidrawable_meshes
+                .sort_by_cached_key(|_, set| key(set.representative_entity()));
+        }
+        if self.batchable_meshes.len() > 1 {
+            self.batchable_meshes.sort_by_cached_key(|_, bin| {
+                key(bin.entities().first().map(|(entity, _)| *entity))
+            });
+        }
+    }
+
     /// Bins a new entity.
     ///
     /// The `phase_type` parameter specifies whether the entity is a
@@ -2440,6 +2459,33 @@ mod tests {
         }
 
         /// A single operation that we perform on the multidrawable batch set.
+        // Moving a batch must preserve its instances and the phase's entity cache.
+        {
+            let mut phase = super::BinnedRenderPhase::<MockBinnedPhaseItem>::new(
+                super::GpuPreprocessingMode::PreprocessingOnly,
+            );
+            let entity = |i| Entity::from_index(EntityIndex::from_raw_u32(i).unwrap());
+            for (index, bin) in [(1, 8), (2, 2), (3, 8), (4, 5)] {
+                phase.add(
+                    MockBinnedPhaseItemBatchSetKey,
+                    MockBinnedPhaseItemBinKey(bin),
+                    (entity(index), entity(index).into()),
+                    InputUniformIndex(index),
+                    super::BinnedRenderPhaseType::BatchableMesh,
+                );
+            }
+            // Equal keys keep their order.
+            phase.sort_mesh_batches_by_key(|id| id != Some(entity(2).into()));
+            let bins: Vec<_> = phase
+                .batchable_meshes
+                .iter()
+                .map(|((_, key), bin)| (key.0, bin.entities().len()))
+                .collect();
+            assert_eq!(bins, [(2, 1), (8, 2), (5, 1)]);
+            phase.remove(entity(1).into());
+            assert_eq!(phase.batchable_meshes[1].entities().len(), 1);
+        }
+
         #[derive(Arbitrary, Debug)]
         enum RenderMultidrawableBatchSetOperation {
             /// Add an entity (mock mesh instance) to the batch set.

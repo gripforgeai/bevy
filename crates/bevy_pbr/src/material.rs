@@ -1795,6 +1795,61 @@ where
     }
 }
 
+/// Optional system for `RenderSystems::PhaseSort`. Draw near opaque batches first
+/// so the existing depth test can reject covered fragments. This is a heuristic:
+/// a batch can contain several instances. Leave it off for applications depending
+/// on the insertion order of coplanar surfaces or custom draw commands.
+pub fn sort_opaque_3d_front_to_back(
+    views: Query<&ExtractedView>,
+    mut phases: ResMut<ViewBinnedRenderPhases<Opaque3d>>,
+    instances: Res<RenderMeshInstances>,
+    meshes: Res<RenderAssets<RenderMesh>>,
+    buffers: Option<Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
+) {
+    for view in &views {
+        let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
+            continue;
+        };
+        let range = view.rangefinder3d();
+        phase.sort_mesh_batches_by_key(|entity| {
+            let Some(entity) = entity else {
+                return u32::MAX;
+            };
+            let Some(data) = instances.render_mesh_queue_data(entity) else {
+                return u32::MAX;
+            };
+            let Some(mesh) = meshes.get(data.mesh_asset_id()) else {
+                return u32::MAX;
+            };
+            let center = get_mesh_instance_world_from_local(
+                entity,
+                data.current_uniform_index,
+                &instances,
+                buffers.as_deref(),
+            )
+            .transform_point3(mesh.aabb_center);
+            opaque_depth_bucket(range.distance(&center))
+        });
+    }
+}
+
+// A camera looks down -Z. Four buckets per octave keep nearby batches together
+// without splitting them or allocating a second set of GPU instance buffers.
+fn opaque_depth_bucket(view_z: f32) -> u32 {
+    if view_z.is_finite() {
+        (-view_z).max(0.0).to_bits() >> 21
+    } else {
+        u32::MAX
+    }
+}
+
+#[test]
+fn opaque_depth_buckets_are_front_to_back() {
+    assert!(opaque_depth_bucket(-1.0) < opaque_depth_bucket(-2.0));
+    assert_eq!(opaque_depth_bucket(-2.0), opaque_depth_bucket(-2.1));
+    assert_eq!(opaque_depth_bucket(f32::NAN), u32::MAX);
+}
+
 /// Returns the world-from-local transform for the given mesh instance.
 pub fn get_mesh_instance_world_from_local(
     entity: MainEntity,
