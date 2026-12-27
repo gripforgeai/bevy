@@ -328,6 +328,7 @@ pbr_input.material.uv_transform = uv_transform;
         }
         pbr_input.material.emissive = emissive;
 
+        var packed_occlusion = 1.0;
         // metallic and perceptual roughness
 @if(BINDLESS)
         var metallic: f32 = pbr_bindings::material_array[material_indices[slot].material].metallic;
@@ -360,6 +361,7 @@ pbr_input.material.uv_transform = uv_transform;
                 perceptual_roughness *= metallic_roughness.r;
                 metallic *= metallic_roughness.g;
             } else {
+                packed_occlusion = metallic_roughness.r;
                 // Sampling from GLTF standard channels
                 perceptual_roughness *= metallic_roughness.g;
                 metallic *= metallic_roughness.b;
@@ -516,7 +518,9 @@ pbr_input.material.uv_transform = uv_transform;
         var diffuse_occlusion: vec3<f32> = vec3(1.0);
         var specular_occlusion: f32 = 1.0;
 @if(VERTEX_UVS)
-        if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_OCCLUSION_TEXTURE_BIT) != 0u) {
+        if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_PACKED_OCCLUSION_BIT) != 0u) {
+            diffuse_occlusion = vec3<f32>(packed_occlusion);
+        } else if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_OCCLUSION_TEXTURE_BIT) != 0u) {
             @if(BINDLESS)
             let texture = bindless_textures_2d[material_indices[slot].occlusion_texture];
             @else

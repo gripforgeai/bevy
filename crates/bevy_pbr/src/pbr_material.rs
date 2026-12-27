@@ -1004,6 +1004,8 @@ bitflags::bitflags! {
         const SPECULAR_TEXTURE           = 1 << 18;
         const SPECULAR_TINT_TEXTURE      = 1 << 19;
         const METALLIC_ROUGHNESS_RG      = 1 << 20; // Roughness in red, metallic in green
+        // Same sampler, texture and UVs. The occlusion channel can reuse the material fetch.
+        const PACKED_OCCLUSION           = 1 << 21;
         const ALPHA_MODE_RESERVED_BITS   = Self::ALPHA_MODE_MASK_BITS << Self::ALPHA_MODE_SHIFT_BITS; // ← Bitmask reserving bits for the `AlphaMode`
         const ALPHA_MODE_OPAQUE          = 0 << Self::ALPHA_MODE_SHIFT_BITS;                          // ← Values are just sequential values bitshifted into
         const ALPHA_MODE_MASK            = 1 << Self::ALPHA_MODE_SHIFT_BITS;                          //   the bitmask, and can range from 0 to 7.
@@ -1102,6 +1104,14 @@ impl AsBindGroupShaderType<StandardMaterialUniform> for StandardMaterial {
         }
         if self.occlusion_texture.is_some() {
             flags |= StandardMaterialFlags::OCCLUSION_TEXTURE;
+            // Keep the original flags and bindings for custom shaders. A glTF image
+            // owns the sampler, and StandardMaterial applies a single UV transform.
+            if self.occlusion_texture == self.metallic_roughness_texture
+                && self.occlusion_channel == self.metallic_roughness_channel
+                && !flags.contains(StandardMaterialFlags::METALLIC_ROUGHNESS_RG)
+            {
+                flags |= StandardMaterialFlags::PACKED_OCCLUSION;
+            }
         }
         if self.double_sided {
             flags |= StandardMaterialFlags::DOUBLE_SIDED;
@@ -1620,5 +1630,36 @@ impl Material for StandardMaterial {
                 (key.bind_group_data.bits() >> STANDARD_MATERIAL_KEY_DEPTH_BIAS_SHIFT) as i32;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod packed_occlusion_tests {
+    use super::*;
+
+    #[test]
+    fn only_share_occlusion_samples_for_the_same_texture_and_coordinates() {
+        let mut images = bevy_asset::Assets::<Image>::default();
+        let shared = images.add(Image::default());
+        let gpu = RenderAssets::<GpuImage>::default();
+        let packed = |material: &StandardMaterial| {
+            let uniform: StandardMaterialUniform = material.as_bind_group_shader_type(&gpu);
+            uniform.flags & StandardMaterialFlags::PACKED_OCCLUSION.bits() != 0
+        };
+
+        let mut material = StandardMaterial::default();
+        assert!(!packed(&material));
+        material.occlusion_texture = Some(shared.clone());
+        assert!(!packed(&material));
+        material.metallic_roughness_texture = Some(images.add(Image::default()));
+        assert!(!packed(&material));
+        material.metallic_roughness_texture = Some(shared);
+        assert!(packed(&material));
+        material.occlusion_channel = UvChannel::Uv1;
+        assert!(!packed(&material));
+        material.metallic_roughness_channel = UvChannel::Uv1;
+        assert!(packed(&material));
+        material.occlusion_texture = None;
+        assert!(!packed(&material));
     }
 }
