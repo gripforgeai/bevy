@@ -23,6 +23,11 @@ pub struct RenderDevice {
         test,
         all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
     ))]
+    reuse_depth_views: bool,
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
     buffer_groups: Option<std::sync::Arc<super::buffer_groups::BufferGroups>>,
 }
 
@@ -40,8 +45,23 @@ impl RenderDevice {
                 test,
                 all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
             ))]
+            reuse_depth_views: false,
+            #[cfg(any(
+                test,
+                all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+            ))]
             buffer_groups: None,
         }
+    }
+
+    /// Reuse identical depth array views on subsequently created targets.
+    /// Each texture owns up to sixteen views. No shadow draw or clear is skipped.
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    pub fn enable_depth_view_reuse(&mut self) {
+        self.reuse_depth_views = true;
     }
 
     /// Opt in on the render world's device before drawing. Retain up to 96
@@ -290,8 +310,15 @@ impl RenderDevice {
     ///
     /// `desc` specifies the general format of the texture.
     pub fn create_texture(&self, desc: &wgpu::TextureDescriptor) -> Texture {
-        let wgpu_texture = self.device.create_texture(desc);
-        Texture::from(wgpu_texture)
+        let texture = Texture::from(self.device.create_texture(desc));
+        #[cfg(any(
+            test,
+            all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+        ))]
+        if self.reuse_depth_views && reusable_depth_target(desc) {
+            return texture.with_depth_view_reuse();
+        }
+        texture
     }
 
     /// Creates a new [`Sampler`].
@@ -364,4 +391,43 @@ mod tests {
         assert_eq!(RenderDevice::align_copy_bytes_per_row(align + 1), align * 2);
         assert_eq!(RenderDevice::align_copy_bytes_per_row(align), align);
     }
+}
+
+#[cfg(any(
+    test,
+    all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+))]
+fn reusable_depth_target(desc: &wgpu::TextureDescriptor<'_>) -> bool {
+    desc.dimension == wgpu::TextureDimension::D2
+        && desc.size.depth_or_array_layers > 1
+        && desc.format.has_depth_aspect()
+        && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+}
+
+#[test]
+fn reuse_only_depth_array_attachments() {
+    use wgpu::{Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages};
+    let mut desc = TextureDescriptor {
+        label: None,
+        size: Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 4,
+        },
+        dimension: TextureDimension::D2,
+        mip_level_count: 1,
+        sample_count: 1,
+        format: TextureFormat::Depth32Float,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    };
+    assert!(reusable_depth_target(&desc));
+    desc.size.depth_or_array_layers = 1;
+    assert!(!reusable_depth_target(&desc));
+    desc.size.depth_or_array_layers = 4;
+    desc.format = TextureFormat::Rgba8Unorm;
+    assert!(!reusable_depth_target(&desc));
+    desc.format = TextureFormat::Depth32Float;
+    desc.usage = TextureUsages::TEXTURE_BINDING;
+    assert!(!reusable_depth_target(&desc));
 }
