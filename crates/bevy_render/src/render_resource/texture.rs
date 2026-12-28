@@ -10,6 +10,12 @@ use core::ops::Deref;
 
 define_atomic_id!(TextureId);
 
+#[cfg(any(
+    test,
+    all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+))]
+mod depth_views;
+
 wgpu_wrapper! {
     #[derive(Clone, Debug)]
     struct WgpuTexture(wgpu::Texture);
@@ -32,6 +38,11 @@ wgpu_wrapper! {
 pub struct Texture {
     id: TextureId,
     value: WgpuTexture,
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    depth_views: Option<std::sync::Arc<depth_views::DepthViews>>,
 }
 
 impl Texture {
@@ -43,7 +54,24 @@ impl Texture {
 
     /// Creates a view of this texture.
     pub fn create_view(&self, desc: &wgpu::TextureViewDescriptor) -> TextureView {
-        TextureView::from(self.value.create_view(desc))
+        let create = || TextureView::from(self.value.create_view(desc));
+        #[cfg(any(
+            test,
+            all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+        ))]
+        if let Some(cache) = &self.depth_views {
+            return cache.get(desc, create);
+        }
+        create()
+    }
+
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    pub(crate) fn with_depth_view_reuse(mut self) -> Self {
+        self.depth_views = Some(Default::default());
+        self
     }
 }
 
@@ -52,6 +80,11 @@ impl From<wgpu::Texture> for Texture {
         Texture {
             id: TextureId::new(),
             value: WgpuTexture::new(value),
+            #[cfg(any(
+                test,
+                all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+            ))]
+            depth_views: None,
         }
     }
 }

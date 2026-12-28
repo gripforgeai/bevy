@@ -587,6 +587,15 @@ fn apply_pbr_lighting(
         // note point and spot lights aren't skippable, as the relevant lights are filtered in `assign_lights_to_clusters`
         let light = &view_bindings::lights.directional_lights[i];
 
+        // Both direct lobes use saturate(dot(N, L)). Avoid a cascade lookup
+        // for a backlit surface. Keep paths with an independent normal, a
+        // transmitted lobe, cascade diagnostics or implicit shadow derivatives.
+        @if(!STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_DIFFUSE_TRANSMISSION && !DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES && !NO_ARRAY_TEXTURES_SUPPORT) {
+            if dot(lighting_input.layers[LAYER_BASE].N, (*light).direction_to_light.xyz) <= 0.0 {
+                continue;
+            }
+        }
+
         // If we're lightmapped, disable diffuse contribution from the light if
         // requested, to avoid double-counting light.
         @if(LIGHTMAP)
@@ -612,6 +621,13 @@ fn apply_pbr_lighting(
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
+        // A fully occluded direct lobe has zero contribution. Transmitted light
+        // is shaded from another position, and cascade visualisation uses the result.
+        @if(!STANDARD_MATERIAL_DIFFUSE_TRANSMISSION && !DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES) {
+            if shadow == 0.0 {
+                continue;
+            }
+        }
         var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
 
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)

@@ -107,7 +107,7 @@ pub mod prelude {
 }
 pub use bevy_extract::{
     extract_param::Extract,
-    extract_plugin::{ExtractSchedule, MainWorld},
+    extract_plugin::{apply_extract_commands_early, ExtractSchedule, MainWorld},
 };
 
 use crate::{

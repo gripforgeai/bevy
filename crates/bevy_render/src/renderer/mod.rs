@@ -1,3 +1,8 @@
+#[cfg(any(
+    test,
+    all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+))]
+mod buffer_groups;
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
 mod render_context;
@@ -76,6 +81,21 @@ pub enum RenderGraphSystems {
     Finish,
 }
 
+fn needs_final_submission(browser_webgpu: bool, screenshots: bool, readbacks: bool) -> bool {
+    !browser_webgpu || screenshots || readbacks
+}
+
+#[test]
+fn only_idle_browser_webgpu_frames_skip_the_final_submission() {
+    for browser_webgpu in [false, true] {
+        assert!(needs_final_submission(browser_webgpu, true, false));
+        assert!(needs_final_submission(browser_webgpu, false, true));
+        assert!(needs_final_submission(browser_webgpu, true, true));
+    }
+    assert!(needs_final_submission(false, false, false));
+    assert!(!needs_final_submission(true, false, false));
+}
+
 /// The main render system that drives the rendering process. This system runs the [`RenderGraph`]
 /// schedule, runs any finalization commands like screenshot captures and GPU readbacks, and
 /// calls present on swap chains that need to be presented.
@@ -93,7 +113,26 @@ pub fn render_system(
 
     world.run_schedule(RenderGraph);
 
-    {
+    #[cfg(any(
+        test,
+        all(target_arch = "wasm32", feature = "webgpu", not(feature = "webgl"))
+    ))]
+    if let Some(device) = world.get_resource::<RenderDevice>() {
+        device.finish_buffer_groups();
+    }
+
+    // Browser WebGPU enqueues writes directly. An empty encoder after the graph
+    // adds a second submission to the completion fence on every ordinary frame.
+    // Keep the final flush on backends that can stage writes until submit.
+    if needs_final_submission(
+        cfg!(all(
+            target_arch = "wasm32",
+            feature = "webgpu",
+            not(feature = "webgl")
+        )),
+        crate::view::screenshot::has_screenshot_commands(world),
+        crate::gpu_readback::has_readback_commands(world),
+    ) {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
 

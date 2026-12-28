@@ -55,6 +55,7 @@ impl<L: AppLabel + Default + Copy + Eq> Plugin for ExtractPlugin<L> {
         app.init_resource::<ScratchMainWorld>();
 
         let mut sub_app = SubApp::new();
+        sub_app.init_resource::<ExtractProgress>();
 
         let mut extract_schedule = Schedule::new(ExtractSchedule);
         // We skip applying any commands during the ExtractSchedule
@@ -107,10 +108,49 @@ impl<L: AppLabel + Default + Copy + Eq> Plugin for ExtractPlugin<L> {
 #[derive(ScheduleLabel, PartialEq, Eq, Debug, Clone, Hash, Default)]
 pub struct ExtractSchedule;
 
+#[derive(Resource, Default, PartialEq, Eq)]
+enum ExtractProgress {
+    #[default]
+    Idle,
+    Ready,
+    Applied,
+}
+
+/// Apply deferred extraction in the sub world while the host is waiting.
+///
+/// Only call after extracting with [`ExtractPlugin`] and before running the
+/// secondary schedule. Use this when extraction commands are safe to run
+/// before all systems in that schedule, including systems ordered before
+/// its extract set. Does not run the render schedule or clear trackers.
+///
+/// Returns false outside this window, including on a repeated call. The
+/// regular extract set skips this batch once, even for custom system buffers
+/// whose `apply` method has side effects when empty.
+pub fn apply_extract_commands_early(sub_world: &mut World) -> bool {
+    let Some(mut state) = sub_world.get_resource_mut::<ExtractProgress>() else {
+        return false;
+    };
+    if *state != ExtractProgress::Ready {
+        return false;
+    }
+    *state = ExtractProgress::Applied;
+    flush_extraction(sub_world);
+    true
+}
+
 /// Applies the commands from the extract schedule. This happens during
 /// the sub schedule rather than during extraction to allow the commands to run in parallel with the
 /// main app when pipelined processing is enabled.
 fn apply_extract_commands(sub_world: &mut World) {
+    if let Some(mut state) = sub_world.get_resource_mut::<ExtractProgress>() {
+        if core::mem::take(&mut *state) == ExtractProgress::Applied {
+            return;
+        }
+    }
+    flush_extraction(sub_world);
+}
+
+fn flush_extraction(sub_world: &mut World) {
     sub_world.resource_scope(|sub_world, mut schedules: Mut<Schedules>| {
         schedules
             .get_mut(ExtractSchedule)
@@ -144,6 +184,9 @@ pub fn extract(main_world: &mut World, sub_world: &mut World) {
     let inserted_world = sub_world.remove_resource::<MainWorld>().unwrap();
     let scratch_world = core::mem::replace(main_world, inserted_world.0);
     main_world.insert_resource(ScratchMainWorld(scratch_world));
+    if let Some(mut state) = sub_world.get_resource_mut::<ExtractProgress>() {
+        *state = ExtractProgress::Ready;
+    }
 }
 
 #[cfg(test)]
@@ -212,6 +255,70 @@ mod test {
         ) -> Option<Self::Out> {
             Some((RenderComponent, RenderComponentExtra))
         }
+    }
+
+    #[test]
+    fn early_commands_are_applied_once_before_the_secondary_schedule() {
+        use super::{apply_extract_commands_early, ExtractSchedule, MainWorld};
+        use bevy_ecs::system::{Deferred, SystemBuffer};
+
+        #[derive(Default)]
+        struct Counter;
+        #[derive(Default, Resource)]
+        struct Totals(u32, u32);
+        impl SystemBuffer for Counter {
+            fn queue(
+                &mut self,
+                _: &bevy_ecs::system::SystemMeta,
+                _: bevy_ecs::world::DeferredWorld,
+            ) {
+                unreachable!("extraction applies buffers directly");
+            }
+            fn apply(&mut self, _: &bevy_ecs::system::SystemMeta, world: &mut World) {
+                assert!(!world.contains_resource::<MainWorld>());
+                world.resource_mut::<Totals>().0 += 1;
+            }
+        }
+
+        let mut app = App::new();
+        app.add_plugins(ExtractPlugin::<ExtractApp>::new(
+            |_, _| {},
+            MySchedule::base_schedule,
+            MySchedule.intern(),
+            MyScheduleSystems::ExtractCommands.intern(),
+            MyScheduleSystems::PostCleanup.intern(),
+        ));
+        assert!(!apply_extract_commands_early(app.world_mut()));
+        let view = app.sub_app_mut(ExtractApp);
+        view.update_schedule = Some(MySchedule.intern());
+        view.init_resource::<Totals>()
+            .add_systems(ExtractSchedule, |_: Deferred<Counter>| {})
+            .add_systems(
+                MySchedule,
+                (|mut t: ResMut<Totals>| t.1 += 1).after(MyScheduleSystems::ExtractCommands),
+            );
+        assert!(!apply_extract_commands_early(view.world_mut()));
+
+        let apps = app.sub_apps_mut();
+        let sub = apps
+            .sub_apps
+            .get_mut(&bevy_app::AppLabel::intern(&ExtractApp))
+            .unwrap();
+        sub.extract(apps.main.world_mut());
+        let world = sub.world_mut();
+        assert_eq!(world.resource::<Totals>().0, 0);
+        assert!(apply_extract_commands_early(world));
+        assert_eq!(world.resource::<Totals>().0, 1);
+        assert_eq!(world.resource::<Totals>().1, 0);
+        assert!(!apply_extract_commands_early(world));
+        sub.update();
+        assert!(!apply_extract_commands_early(sub.world_mut()));
+        let count = sub.world().resource::<Totals>();
+        assert_eq!((count.0, count.1), (1, 1));
+
+        app.update();
+        let count = app.sub_app(ExtractApp).world().resource::<Totals>();
+        assert_eq!((count.0, count.1), (2, 2));
     }
 
     #[test]
