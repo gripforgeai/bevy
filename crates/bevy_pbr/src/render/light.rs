@@ -3058,6 +3058,20 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
+    // Only restrict fragments for explicitly bounded directional receivers.
+    // The full attachment still clears every frame, even when the camera moves.
+    if !occlusion_culling
+        && let Some(regions) = world.get_resource::<super::DirectionalShadowScissors>()
+        && let Some(LightEntity::Directional { .. }) = world.get::<LightEntity>(view_light_entity)
+        && let Some(rect) = regions.rect(
+            extracted_light_view.retained_view_entity,
+            extracted_light_view.clip_from_world,
+            extracted_light_view.viewport,
+        )
+    {
+        render_pass.set_scissor_rect(rect.x, rect.y, rect.z, rect.w);
+    }
+
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
