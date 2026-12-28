@@ -657,21 +657,31 @@ fn point_light(
     // Base layer
 
     let a = (*input).layers[LAYER_BASE].roughness;
-    let specular_L_a_prime = compute_specular_layer_values_for_point_light(
-        input,
-        LAYER_BASE,
-        V,
-        light_to_frag,
-        (*light).position_radius.w,
-        distance,
-    );
-    let L_spec = specular_L_a_prime.xyz;
-    let a_prime = specular_L_a_prime.w;
-    var specular_derived_input = derive_lighting_input(N, V, L_spec);
+    let light_radius = (*light).position_radius.w;
+    var derived_input = derive_lighting_input(N, V, L);
+
+    // A punctual source has no representative sphere to project onto the
+    // reflection ray. Both lobes see the same direction. Keep the full
+    // projection even for very small nonzero radii, including grazing hits.
+    var specular_derived_input = derived_input;
+    var a_prime = saturate(a);
+    if light_radius != 0.0 {
+        let projected = compute_specular_layer_values_for_point_light(
+            input, LAYER_BASE, V, light_to_frag, light_radius, distance,
+        );
+        specular_derived_input = derive_lighting_input(N, V, projected.xyz);
+        a_prime = projected.w;
+    }
+
+    // A coat has its own normal and can be lit when the base is not.
+    @if(!STANDARD_MATERIAL_CLEARCOAT) {
+        if derived_input.NdotL == 0.0 && specular_derived_input.NdotL == 0.0 {
+            return vec3<f32>(0.0);
+        }
+    }
 
     let normalizationFactor = a / a_prime;
     let specular_intensity = normalizationFactor * normalizationFactor;
-
     let brdf_roughness = mix(a, a_prime, specular_fix_remap(a));
 
 @if(STANDARD_MATERIAL_ANISOTROPY)
@@ -680,7 +690,6 @@ fn point_light(
     var specular_light = specular(input, &specular_derived_input, brdf_roughness, specular_intensity);
 
     // Sphere area light visibility (solid-angle attenuation)
-    let light_radius = (*light).position_radius.w;
     if light_radius > 0.0 {
         let solid_angle = light_radius * light_radius / (distance * distance);
         specular_light *= saturate(specular_derived_input.NdotL / max(specular_derived_input.NdotL + solid_angle, 1e-4));
@@ -747,8 +756,6 @@ fn point_light(
     }
 
     // Diffuse.
-    // Comes after specular since its N⋅L is used in the lighting equation.
-    var derived_input = derive_lighting_input(N, V, L);
     var diffuse = vec3(0.0);
     if (enable_diffuse) {
         diffuse = diffuse_color * Fd_Burley(input, &derived_input);
