@@ -580,6 +580,16 @@ impl SubApps {
             let _bevy_frame_update_span = info_span!("main app").entered();
             self.main.run_default_schedule();
         }
+        self.update_after_main();
+    }
+
+    /// Extracts and updates the secondary apps, then clears main world trackers.
+    ///
+    /// A host waiting for a render slot can run [`SubApp::run_default_schedule`]
+    /// on [`Self::main`] first and call this exactly once when the slot opens.
+    /// Do not run another main schedule or clear trackers in between. Prefer
+    /// [`Self::update`] when no scheduling boundary is needed.
+    pub fn update_after_main(&mut self) {
         for (_label, sub_app) in self.sub_apps.iter_mut() {
             #[cfg(feature = "trace")]
             let _sub_app_span = info_span!("sub app", name = ?_label).entered();
@@ -645,5 +655,43 @@ mod tests {
         sub_app.update();
 
         assert_eq!(sub_app.world().resource::<Messages<TestMsg>>().len(), 0);
+    }
+
+    #[test]
+    fn deferred_extraction_consumes_one_main_update_and_clears_trackers_last() {
+        use crate::{App, Main, SubApp, Update};
+        use bevy_derive::AppLabel;
+        use bevy_ecs::{prelude::*, schedule::ScheduleLabel};
+
+        #[derive(AppLabel, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        struct View;
+        #[derive(Resource, Default)]
+        struct Counts(u32, u32);
+
+        let mut app = App::new();
+        app.init_resource::<Counts>();
+        app.add_systems(Update, |mut counts: ResMut<Counts>| counts.0 += 1);
+        let mut view = SubApp::new();
+        view.update_schedule = Some(Main.intern());
+        view.init_resource::<Counts>();
+        view.set_extract(|world, target| {
+            assert!(world.is_resource_changed::<Counts>());
+            target.resource_mut::<Counts>().0 = world.resource::<Counts>().0;
+        });
+        view.add_systems(Main, |mut counts: ResMut<Counts>| {
+            counts.1 += 1;
+            assert_eq!(counts.0, counts.1);
+        });
+        app.insert_sub_app(View, view);
+        app.update();
+        let apps = app.sub_apps_mut();
+        apps.main.run_default_schedule();
+        assert_eq!(apps.main.world().resource::<Counts>().0, 2);
+        assert_eq!(app.sub_app(View).world().resource::<Counts>().1, 1);
+        app.sub_apps_mut().update_after_main();
+        assert!(!app.world().is_resource_changed::<Counts>());
+        assert_eq!(app.sub_app(View).world().resource::<Counts>().1, 2);
+        app.update();
+        assert_eq!(app.sub_app(View).world().resource::<Counts>().1, 3);
     }
 }
