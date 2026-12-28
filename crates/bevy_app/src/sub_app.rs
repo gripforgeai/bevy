@@ -560,6 +560,33 @@ impl SubApp {
     }
 }
 
+/// A single, unfinished secondary update returned by [`SubApps::extract_before_wait`].
+///
+/// Carries no world borrow. Keep the set of apps stable until [`Self::finish`].
+#[must_use = "finish the secondary update before starting another main schedule"]
+pub struct PendingSubApps(Option<InternedAppLabel>);
+
+impl PendingSubApps {
+    /// Whether the requested extraction has already run.
+    pub fn extracted(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Run the remaining work exactly once on the original collection.
+    pub fn finish(self, apps: &mut SubApps) {
+        if let Some(label) = self.0 {
+            let app = apps
+                .sub_apps
+                .get_mut(&label)
+                .expect("prepared sub-app removed");
+            app.update();
+            apps.main.world.clear_trackers();
+        } else {
+            apps.update_after_main();
+        }
+    }
+}
+
 /// The collection of sub-apps that belong to an [`App`].
 #[derive(Default)]
 pub struct SubApps {
@@ -581,6 +608,25 @@ impl SubApps {
             self.main.run_default_schedule();
         }
         self.update_after_main();
+    }
+
+    /// Extract the named secondary world after the main schedule, before waiting
+    /// for permission to run the secondary schedule. Only opt in when extraction
+    /// itself can run before this boundary. A collection with other secondary
+    /// apps keeps its ordinary interleaved extraction and update order at resume.
+    ///
+    /// Consume the returned value with [`PendingSubApps::finish`] instead of
+    /// calling [`Self::update_after_main`]. Do not mutate the main world or
+    /// change the collection between the two calls.
+    pub fn extract_before_wait(&mut self, label: impl AppLabel) -> PendingSubApps {
+        if self.sub_apps.len() == 1 {
+            let label = label.intern();
+            if let Some(app) = self.sub_apps.get_mut(&label) {
+                app.extract(&mut self.main.world);
+                return PendingSubApps(Some(label));
+            }
+        }
+        PendingSubApps(None)
     }
 
     /// Extracts and updates the secondary apps, then clears main world trackers.
@@ -693,5 +739,65 @@ mod tests {
         assert_eq!(app.sub_app(View).world().resource::<Counts>().1, 2);
         app.update();
         assert_eq!(app.sub_app(View).world().resource::<Counts>().1, 3);
+    }
+
+    #[test]
+    fn only_the_requested_single_sub_app_extracts_before_the_wait() {
+        use crate::{App, Main, SubApp, Update};
+        use bevy_derive::AppLabel;
+        use bevy_ecs::{prelude::*, schedule::ScheduleLabel};
+
+        #[derive(AppLabel, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        enum Target {
+            Render,
+            Other,
+        }
+        #[derive(Resource, Default)]
+        struct Counts(u32, u32);
+
+        let mut app = App::new();
+        let mut render = SubApp::new();
+        render.update_schedule = Some(Main.intern());
+        render.init_resource::<Counts>();
+        app.init_resource::<Counts>();
+        app.add_systems(Update, |mut n: ResMut<Counts>| n.0 += 1);
+        render.set_extract(|main, view| {
+            assert!(main.is_resource_changed::<Counts>());
+            let mut counts = view.resource_mut::<Counts>();
+            counts.0 += 1;
+            assert_eq!(counts.0, main.resource::<Counts>().0);
+        });
+        render.add_systems(Main, |mut n: ResMut<Counts>| {
+            n.1 += 1;
+            assert_eq!(n.0, n.1);
+        });
+        app.insert_sub_app(Target::Render, render);
+        for (index, target) in [Target::Render, Target::Other, Target::Render]
+            .into_iter()
+            .enumerate()
+        {
+            if index == 2 {
+                app.insert_sub_app(Target::Other, SubApp::new());
+            }
+            let apps = app.sub_apps_mut();
+            apps.main.run_default_schedule();
+            let pending = apps.extract_before_wait(target);
+            assert_eq!(pending.extracted(), index == 0);
+            let view = app.sub_app(Target::Render).world().resource::<Counts>();
+            assert_eq!(view.0, index as u32 + u32::from(index == 0));
+            assert_eq!(view.1, index as u32);
+            assert!(app.world().is_resource_changed::<Counts>());
+            pending.finish(app.sub_apps_mut());
+            assert!(!app.world().is_resource_changed::<Counts>());
+            assert_eq!(
+                app.sub_app(Target::Render).world().resource::<Counts>().1,
+                index as u32 + 1
+            );
+        }
+        app.update();
+        assert_eq!(
+            app.sub_app(Target::Render).world().resource::<Counts>().1,
+            4
+        );
     }
 }
